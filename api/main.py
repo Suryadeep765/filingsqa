@@ -3,6 +3,7 @@ from pydantic import BaseModel
 
 from api.retrieval import Retriever
 from api.generate import Generator
+from api.agentic import build_graph
 
 
 app = FastAPI(
@@ -13,6 +14,7 @@ app = FastAPI(
 
 retriever = Retriever()
 generator = Generator()
+agent = build_graph(retriever, generator)
 
 
 class SearchRequest(BaseModel):
@@ -70,4 +72,26 @@ def ask(request: AskRequest):
         "question": request.question,
         "answer": answer,
         "sources": sources,
+    }
+
+
+@app.post("/ask_agentic")
+def ask_agentic(request: AskRequest):
+    out = agent.invoke({"question": request.question})
+
+    return {
+        "question": request.question,
+        "answer": out["answer"],
+        "grounded": out.get("grounded", False),
+        "attempts": out["attempts"],
+        "queries_tried": out["queries_tried"],
+        "sources": [
+            {
+                "company_name": c["company_name"],
+                "accession_number": c["accession_number"],
+                "item": c["item"],
+                "score": c["score"],
+            }
+            for c in out["contexts"]
+        ],
     }

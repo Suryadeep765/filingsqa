@@ -1,0 +1,331 @@
+From 243d82d5ea3ca650101c660b5e621c7fa89fa85b Mon Sep 17 00:00:00 2001
+From: Suryadeep <you@example.com>
+Date: Fri, 4 Dec 2026 08:08:20 +0000
+Subject: [PATCH] Add agentic RAG layer: LangGraph retriever/answerer/verifier
+ loop, /ask_agentic endpoint, agentic eval
+
+---
+ api/agentic.py      | 136 ++++++++++++++++++++++++++++++++++++++++++++
+ api/main.py         |  26 ++++++++-
+ eval/run_agentic.py | 106 ++++++++++++++++++++++++++++++++++
+ requirements.txt    |   1 +
+ 4 files changed, 268 insertions(+), 1 deletion(-)
+ create mode 100644 api/agentic.py
+ create mode 100644 eval/run_agentic.py
+
+diff --git a/api/agentic.py b/api/agentic.py
+new file mode 100644
+index 0000000..cb7d370
+--- /dev/null
++++ b/api/agentic.py
+@@ -0,0 +1,136 @@
++"""Agentic layer on top of the existing FilingsQA retriever/generator.
++
++    Retriever -> Answerer -> Verifier --grounded--> Finalize
++        ^                        |
++        |____ not grounded ______|  (rewritten query + feedback, bounded retries)
++
++Pattern adapted from fluiz7/grounded-rag (MIT), re-implemented on FAISS + BGE + Ollama.
++"""
++import json
++import re
++from typing import TypedDict
++
++import ollama
++from langgraph.graph import END, START, StateGraph
++
++from api.generate import Generator
++from api.retrieval import Retriever
++from config.settings import LLM_MODEL, OLLAMA_HOST
++
++REFUSAL = "I don't have enough information in the retrieved filings to answer that."
++MAX_RETRIES = 2
++
++CRITIC_PROMPT = """You are a strict verifier of answers about SEC filings.
++Decide whether EVERY claim in the ANSWER is supported by the CONTEXT.
++Reply with one JSON object only:
++{{"grounded": true or false,
++  "unsupported_claims": ["..."],
++  "query": "<if not grounded, a better search query for the missing evidence, else empty>"}}
++
++QUESTION: {question}
++
++CONTEXT:
++{context}
++
++ANSWER: {answer}"""
++
++REWRITE_PROMPT = """The SEC filing excerpts retrieved for this question did not contain the answer.
++Queries already tried: {tried}
++Write ONE different search query (company name, deal terms, synonyms) likely to find it.
++Reply with the query only.
++
++QUESTION: {question}"""
++
++_NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
++
++
++class State(TypedDict, total=False):
++    question: str
++    query: str
++    queries_tried: list
++    contexts: list
++    answer: str
++    draft: str
++    feedback: str
++    critique: str
++    grounded: bool
++    attempts: int
++
++
++def _key(c):
++    return (c["accession_number"], c["item"], c["text"][:80])
++
++
++def unsupported_numbers(answer, contexts):
++    """Deterministic check: every number in the answer must appear in the retrieved text."""
++    haystack = " ".join(c["text"] for c in contexts).replace(",", "")
++    return [n for n in _NUM.findall(answer) if n.replace(",", "").rstrip(".") not in haystack]
++
++
++def _chat_json(client, prompt):
++    out = client.chat(model=LLM_MODEL, format="json", options={"temperature": 0},
++                      messages=[{"role": "user", "content": prompt}])["message"]["content"]
++    try:
++        data = json.loads(out)
++        return data if isinstance(data, dict) else {}
++    except json.JSONDecodeError:
++        return {}  # fail closed: no verdict == not grounded
++
++
++def build_graph(retriever: Retriever, generator: Generator, top_k: int = 5):
++    client = ollama.Client(host=OLLAMA_HOST)
++
++    def retrieve(s: State):
++        query = s.get("query") or s["question"]
++        seen = {_key(c) for c in s.get("contexts", [])}
++        fresh = [c for c in retriever.search(query, top_k=top_k) if _key(c) not in seen]
++        merged = (s.get("contexts", []) + fresh)[: 2 * top_k]
++        return {"contexts": merged, "attempts": s.get("attempts", 0) + 1,
++                "queries_tried": s.get("queries_tried", []) + [query]}
++
++    def answer(s: State):
++        q = s["question"]
++        if s.get("feedback"):
++            q += f"\n(Your previous answer was rejected: {s['feedback']} Fix this.)"
++        return {"answer": generator.generate(q, s["contexts"])}
++
++    def verify(s: State):
++        ans, ctxs = s["answer"], s["contexts"]
++        if "don't have enough information" in ans.lower():
++            tried = s.get("queries_tried", [])
++            new_q = client.chat(model=LLM_MODEL, options={"temperature": 0}, messages=[{
++                "role": "user",
++                "content": REWRITE_PROMPT.format(question=s["question"], tried=tried)},
++            ])["message"]["content"].strip().strip("\"'")
++            return {"grounded": False, "critique": "answerer found nothing; rewriting query",
++                    "feedback": "", "query": new_q if new_q not in tried else s["question"]}
++        bad = unsupported_numbers(ans, ctxs)
++        if bad:
++            return {"grounded": False, "draft": ans, "query": s["question"],
++                    "feedback": f"these figures do not appear in the sources: {bad}",
++                    "critique": f"numeric check failed: {bad}"}
++        ctx_text = "\n\n".join(f"[{i+1}] {c['company_name']} | {c['item']}\n{c['text']}"
++                               for i, c in enumerate(ctxs))
++        v = _chat_json(client, CRITIC_PROMPT.format(question=s["question"], context=ctx_text, answer=ans))
++        claims = v.get("unsupported_claims") or []
++        grounded = v.get("grounded") is True and not claims
++        return {"grounded": grounded, "critique": json.dumps(v),
++                "draft": "" if grounded else ans,
++                "feedback": "" if grounded else "unsupported claims: " + "; ".join(map(str, claims)),
++                "query": v.get("query") or s["question"]}
++
++    def finalize(s: State):
++        return {} if s.get("grounded") else {"answer": REFUSAL}
++
++    def route(s: State):
++        return "finalize" if s.get("grounded") or s.get("attempts", 0) > MAX_RETRIES else "retrieve"
++
++    g = StateGraph(State)
++    for name, fn in [("retrieve", retrieve), ("answer", answer), ("verify", verify), ("finalize", finalize)]:
++        g.add_node(name, fn)
++    g.add_edge(START, "retrieve")
++    g.add_edge("retrieve", "answer")
++    g.add_edge("answer", "verify")
++    g.add_conditional_edges("verify", route, {"retrieve": "retrieve", "finalize": "finalize"})
++    g.add_edge("finalize", END)
++    return g.compile()
+diff --git a/api/main.py b/api/main.py
+index c7737a5..e8ba63b 100644
+--- a/api/main.py
++++ b/api/main.py
+@@ -3,6 +3,7 @@ from pydantic import BaseModel
+ 
+ from api.retrieval import Retriever
+ from api.generate import Generator
++from api.agentic import build_graph
+ 
+ 
+ app = FastAPI(
+@@ -13,6 +14,7 @@ app = FastAPI(
+ 
+ retriever = Retriever()
+ generator = Generator()
++agent = build_graph(retriever, generator)
+ 
+ 
+ class SearchRequest(BaseModel):
+@@ -70,4 +72,26 @@ def ask(request: AskRequest):
+         "question": request.question,
+         "answer": answer,
+         "sources": sources,
+-    }
+\ No newline at end of file
++    }
++
++
++@app.post("/ask_agentic")
++def ask_agentic(request: AskRequest):
++    out = agent.invoke({"question": request.question})
++
++    return {
++        "question": request.question,
++        "answer": out["answer"],
++        "grounded": out.get("grounded", False),
++        "attempts": out["attempts"],
++        "queries_tried": out["queries_tried"],
++        "sources": [
++            {
++                "company_name": c["company_name"],
++                "accession_number": c["accession_number"],
++                "item": c["item"],
++                "score": c["score"],
++            }
++            for c in out["contexts"]
++        ],
++    }
+diff --git a/eval/run_agentic.py b/eval/run_agentic.py
+new file mode 100644
+index 0000000..ba7869c
+--- /dev/null
++++ b/eval/run_agentic.py
+@@ -0,0 +1,106 @@
++import json
++import time
++from pathlib import Path
++
++from api.retrieval import Retriever
++from api.generate import Generator
++from api.agentic import build_graph
++
++
++GOLDEN_SET_PATH = Path("eval/golden_set.jsonl")
++RESULTS_PATH = Path("results/agentic_results.jsonl")
++
++
++def load_golden_set():
++    records = []
++
++    with GOLDEN_SET_PATH.open(encoding="utf-8") as file:
++        for line in file:
++            line = line.strip()
++            if line:
++                records.append(json.loads(line))
++
++    return records
++
++
++def main():
++    golden_set = load_golden_set()
++
++    retriever = Retriever()
++    generator = Generator()
++    agent = build_graph(retriever, generator)
++
++    RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
++
++    latencies = []
++
++    with RESULTS_PATH.open("w", encoding="utf-8") as output_file:
++        for index, case in enumerate(golden_set, start=1):
++            start = time.perf_counter()
++
++            out = agent.invoke({"question": case["question"]})
++            answer = out["answer"]
++            results = out["contexts"]
++
++            latency = time.perf_counter() - start
++            latencies.append(latency)
++
++            record = {
++                "id": case["id"],
++                "question": case["question"],
++                "expected_answer": case["expected_answer"],
++                "generated_answer": answer,
++                "retrieved_rank": next(
++                    (
++                        rank
++                        for rank, result in enumerate(results, start=1)
++                        if result["accession_number"]
++                        == case["expected_accession"]
++                    ),
++                    None,
++                ),
++                "grounded": out.get("grounded", False),
++                "attempts": out["attempts"],
++                "latency_seconds": latency,
++                "sources": [
++                    {
++                        "company_name": result["company_name"],
++                        "accession_number": result["accession_number"],
++                        "score": result["score"],
++                    }
++                    for result in results
++                ],
++            }
++
++            output_file.write(
++                json.dumps(record, ensure_ascii=False) + "\n"
++            )
++
++            print()
++            print(f"[{index}/{len(golden_set)}] {case['id']}")
++            print(f"Question: {case['question']}")
++            print(f"Expected: {case['expected_answer']}")
++            print(f"Answer:   {answer}")
++            print(f"Latency:  {latency:.2f}s")
++
++    latencies.sort()
++
++    p50_index = int(0.50 * (len(latencies) - 1))
++    p95_index = int(0.95 * (len(latencies) - 1))
++
++    p50 = latencies[p50_index]
++    p95 = latencies[p95_index]
++
++    print()
++    print("=" * 70)
++    print("GENERATION EVALUATION")
++    print("=" * 70)
++    print(f"Questions:        {len(golden_set)}")
++    print(f"Median latency:   {p50:.3f}s")
++    print(f"P95 latency:      {p95:.3f}s")
++    print(f"Results:          {RESULTS_PATH}")
++    print("=" * 70)
++
++
++if __name__ == "__main__":
++    main()
+\ No newline at end of file
+diff --git a/requirements.txt b/requirements.txt
+index 73f1a5d..471a71e 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -12,3 +12,4 @@ pandas
+ psutil
+ pytest
+ httpx
++langgraph
+-- 
+2.43.0
+
