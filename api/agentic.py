@@ -126,11 +126,16 @@ def build_graph(retriever: Retriever, generator: Generator, top_k: int = 5):
         return "finalize" if s.get("grounded") or s.get("attempts", 0) > MAX_RETRIES else "retrieve"
 
     g = StateGraph(State)
-    for name, fn in [("retrieve", retrieve), ("answer", answer), ("verify", verify), ("finalize", finalize)]:
-        g.add_node(name, fn)
-    g.add_edge(START, "retrieve")
-    g.add_edge("retrieve", "answer")
-    g.add_edge("answer", "verify")
-    g.add_conditional_edges("verify", route, {"retrieve": "retrieve", "finalize": "finalize"})
-    g.add_edge("finalize", END)
+    g.add_node("retrieve_node", retrieve)
+    g.add_node("answer_node", answer)
+    g.add_node("verify_node", verify)
+    g.add_node("finalize_node", finalize)
+    g.add_edge(START, "retrieve_node")
+    g.add_edge("retrieve_node", "answer_node")
+    g.add_edge("answer_node", "verify_node")
+    g.add_conditional_edges(
+        "verify_node", route,
+        {"retrieve": "retrieve_node", "finalize": "finalize_node"},
+    )
+    g.add_edge("finalize_node", END)
     return g.compile()
